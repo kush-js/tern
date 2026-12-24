@@ -303,6 +303,8 @@ define_class!(
 				.is_some_and(|window| window.occlusionState().contains(NSWindowOcclusionState::Visible))
 			{
 				view.rebuild_clock();
+				#[cfg(feature = "webview")]
+				super::wpe::retry_display_link(self.mtm());
 				view.request_frame();
 			}
 		}

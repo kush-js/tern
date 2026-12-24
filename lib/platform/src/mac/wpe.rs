@@ -212,10 +212,15 @@ pub fn now() -> f64 {
 /// its pages is shown).
 static TICK: parking_lot::Mutex<Option<Tick>> = parking_lot::Mutex::new(None);
 
+struct Link {
+	link:  Retained<CADisplayLink>,
+	stale: bool,
+}
+
 thread_local! {
 	/// The pages' display link, on the main run loop; paused while there is
 	/// no [`TICK`].
-	static LINK: RefCell<Option<Retained<CADisplayLink>>> = const { RefCell::new(None) };
+	static LINK: RefCell<Option<Link>> = const { RefCell::new(None) };
 }
 
 define_class!(
@@ -270,23 +275,31 @@ fn install_link(screen: &NSScreen, mtm: MainThreadMarker) {
 	// mode is an immutable Foundation constant.
 	unsafe { new.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
 	// A page opened during AppKit's calls may have already installed a link.
-	if let Some(other) = LINK.replace(Some(new)) {
-		other.invalidate();
+	if let Some(other) = LINK.replace(Some(Link { link: new, stale: false })) {
+		other.link.invalidate();
 	}
 }
 
 /// Rebinds the shared web clock to the live main screen, if it was started.
 pub(super) fn rebuild_display_link(mtm: MainThreadMarker) {
-	let Some(old) = LINK.take() else {
+	let Some(mut old) = LINK.take() else {
 		return;
 	};
 	let Some(screen) = NSScreen::mainScreen(mtm) else {
 		// A display change can arrive before a replacement screen is ready.
+		old.stale = true;
 		LINK.set(Some(old));
 		return;
 	};
-	old.invalidate();
+	old.link.invalidate();
 	install_link(&screen, mtm);
+}
+
+/// Retries a wake that arrived before the main screen was ready.
+pub(super) fn retry_display_link(mtm: MainThreadMarker) {
+	if LINK.with_borrow(|link| link.as_ref().is_some_and(|link| link.stale)) {
+		rebuild_display_link(mtm);
+	}
 }
 
 /// Starts ([`Tick`]) or stops the display link's ticks; the engine calls
@@ -296,8 +309,8 @@ fn run(tick: Option<Tick>) {
 	DispatchQueue::main().post(|| {
 		let paused = TICK.lock().is_none();
 		LINK.with_borrow(|link| {
-			if let Some(link) = link {
-				link.setPaused(paused);
+			if let Some(slot) = link {
+				slot.link.setPaused(paused);
 			}
 		});
 	});
