@@ -52,13 +52,13 @@ use super::{
 		scroll_phase, swipe_direction, unbound_command, utf16_len,
 	},
 	menu::{self, Built, Mode},
-	window,
+	system, window,
 };
 #[cfg(feature = "tray")]
 use crate::Tray;
 use crate::{
 	App, Chrome, Cursor, DRect, DSize, DVec2, Decorations, DragData, DragOps, DropOp, EditCommand,
-	Event, FrameTime, Image, Key, Menu, Modifiers, Pointer, PointerButton, PowerEvent, Vec2,
+	Event, FrameTime, Image, Key, Menu, Modifiers, Pointer, PointerButton, Vec2,
 	input::utf16_to_byte,
 };
 
@@ -1282,7 +1282,7 @@ impl StencilView {
 			.set(workspace.accessibilityDisplayShouldIncreaseContrast());
 		iv.differentiate_without_color
 			.set(workspace.accessibilityDisplayShouldDifferentiateWithoutColor());
-		self.start_clock();
+		self.start_clock(self.screen_hz());
 		let center = NSWorkspace::sharedWorkspace().notificationCenter();
 		let observer: &AnyObject = self;
 		// SAFETY: the observer implements the selector taking an
@@ -1578,9 +1578,9 @@ impl StencilView {
 	/// is rebuilt for the new screen; the timer standing in for one (macOS
 	/// 13) starts again at the new screen's rate.
 	pub(crate) fn screen_changed(&self) {
-		let iv = self.ivars();
-		let hz = self.screen_hz();
-		let previous_hz = iv.screen_hz.replace(hz);
+		let previous_hz = self.display_hz();
+		self.rebuild_clock();
+		let hz = self.display_hz();
 		let screen = self.window().and_then(|window| window.screen());
 		tracing::info!(
 			previous_hz,
@@ -1589,21 +1589,6 @@ impl StencilView {
 			scale = screen.as_ref().map(|screen| screen.backingScaleFactor()),
 			"window changed screen"
 		);
-		let stale = matches!(
-			iv.clock.borrow().as_ref(),
-			Some(Clock::Timer { interval, .. }) if (*interval - 1.0 / hz).abs() > 1e-6
-		);
-		if stale {
-			if let Some(clock) = iv.clock.replace(None) {
-				clock.invalidate();
-			}
-			self.start_clock();
-			if iv.frame_requested.get() {
-				self.pause_clock(false);
-			}
-		}
-		self.rebuild_display_link();
-		self.apply_frame_rate();
 		// Moving between displays need not change the backing *size*. The
 		// old display may still be scanning out buffers from this window.
 		self.backing_changed();
@@ -2338,9 +2323,8 @@ impl StencilView {
 	/// Creates the paused vsync clock on the main run loop: the view's
 	/// display link, or where `NSView` has none (macOS 13) a timer at the
 	/// screen's refresh rate.
-	fn start_clock(&self) {
+	fn start_clock(&self, hz: f64) {
 		let target: &AnyObject = self;
-		let hz = self.screen_hz();
 		self.ivars().screen_hz.set(hz);
 		let clock = if self.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
 			// SAFETY: the target implements `stencilDisplayTick:` taking the
@@ -2380,29 +2364,28 @@ impl StencilView {
 		self.ivars().clock.replace(Some(clock));
 	}
 
-	/// Replaces the display link with one on the window's current display,
-	/// keeping whether the clock ran. macOS discards the display object a
-	/// `CADisplayLink` was made for when a display sleeps and wakes (or
-	/// reconnects) under the same display ID, leaving the link unpaused but
-	/// silent; only a new link binds to the live display. No-op for the timer
-	/// (macOS 13) or a detached view.
-	pub(crate) fn rebuild_display_link(&self) {
+	/// Rebinds the display link to the live display after wake or a screen
+	/// change. The macOS 13 timer only needs replacing if its interval
+	/// changed. A detached view has no clock to replace.
+	pub(crate) fn rebuild_clock(&self) {
 		let iv = self.ivars();
-		let Some(old) = iv.clock.borrow_mut().take() else {
+		if iv.clock.borrow().is_none() {
+			return;
+		}
+		let hz = self.screen_hz();
+		let Some(old) = iv.clock.borrow_mut().take_if(|clock| match clock {
+			Clock::Link(_) => true,
+			Clock::Timer { interval, .. } => (*interval - 1.0 / hz).abs() > 1e-6,
+		}) else {
 			return;
 		};
 		let paused = match &old {
-			Clock::Link(link) => Some(link.isPaused()),
-			Clock::Timer { .. } => None,
+			Clock::Link(link) => link.isPaused(),
+			Clock::Timer { paused, .. } => paused.get(),
 		};
-		let Some(paused) = paused else {
-			iv.clock.replace(Some(old));
-			return;
-		};
-		// AppKit may re-enter the view while making the link; the clock stays
-		// empty until the new one is ready, so re-entrant calls stay out.
+		// Leave the slot empty across AppKit calls so nested rebuilds stay out.
 		old.invalidate();
-		self.start_clock();
+		self.start_clock(hz);
 		if !paused || iv.frame_requested.get() {
 			self.pause_clock(false);
 		}
@@ -2657,15 +2640,8 @@ impl StencilView {
 			iv.queued.borrow_mut().push(Queued::Event(event));
 			return false;
 		};
-		// Display sleep or reconnection can leave the link on a display macOS
-		// discarded; rebuild it when the system reports the display back,
-		// whether or not an occlusion change follows.
-		if matches!(
-			&event,
-			Event::Power(PowerEvent::Resume | PowerEvent::DisplayWake | PowerEvent::Unlock)
-				| Event::DisplaysChanged
-		) {
-			self.rebuild_display_link();
+		if system::rebuilds_display_clock(&event) {
+			self.rebuild_clock();
 		}
 		let callback = crate::window_commands::Callback::enter();
 		// A page its WPE engine failed opens again, or moves to WKWebView:

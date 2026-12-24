@@ -302,7 +302,7 @@ define_class!(
 				.window()
 				.is_some_and(|window| window.occlusionState().contains(NSWindowOcclusionState::Visible))
 			{
-				view.rebuild_display_link();
+				view.rebuild_clock();
 				view.request_frame();
 			}
 		}
